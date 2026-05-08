@@ -286,10 +286,20 @@ class ChatDialog(QtWidgets.QWidget):
         annotated_img.save(buffered, format='PNG')
         img_base64 = base64.b64encode(buffered.getvalue()).decode()
         
-        user_msg["content"].insert(0, {
-            "type": "image_url",
-            "image_url": {"url": f"data:image/png;base64,{img_base64}"}
-        })
+        # 构造多模态消息：图片 + 文字
+        user_msg = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{img_base64}"}
+                },
+                {
+                    "type": "text",
+                    "text": question
+                }
+            ]
+        }
         
         # 添加到历史
         self.overlay.chat_history.append(user_msg)

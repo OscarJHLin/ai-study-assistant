@@ -15,7 +15,7 @@ pip install -r requirements.txt
 :: 打包
 echo.
 echo 开始打包...
-pyinstaller --onefile --noconsole --name "AIStudyAssistant" --add-data ".;." main.py
+pyinstaller --onefile --noconsole --name "AIStudyAssistant" main.py
 
 echo.
 echo ======================================
