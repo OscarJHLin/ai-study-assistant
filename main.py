@@ -7,23 +7,37 @@ import sys
 import os
 import threading
 import base64
-import io
 import json
 from datetime import datetime
 
 import requests
 from PyQt5 import QtWidgets, QtCore, QtGui
-from PyQt5.QtCore import Qt, QPoint, QRect
+from PyQt5.QtCore import Qt, QPoint, QRect, QBuffer, QIODevice, pyqtSignal
 from PyQt5.QtGui import QPixmap, QImage, QPainter, QPen, QColor, QBrush, QScreen, QGuiApplication
 import mss
 import keyboard
 
 
 # ============== 配置区 ==============
-API_KEY = "your-api-key-here"
-API_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
-MODEL = "anthropic/claude-3.5-sonnet"
+# 支持通过环境变量覆盖，避免把密钥硬编码进源码 / 提交到 Git。
+API_KEY = os.environ.get("AISA_API_KEY", "your-api-key-here")
+API_ENDPOINT = os.environ.get(
+    "AISA_API_ENDPOINT", "https://openrouter.ai/api/v1/chat/completions"
+)
+MODEL = os.environ.get("AISA_MODEL", "anthropic/claude-3.5-sonnet")
 # ====================================
+
+
+def qimage_to_base64_png(img: QImage) -> str:
+    """将 QImage 编码为 base64 PNG 字符串。
+
+    QImage.save 只接受文件名或 QIODevice，不能直接写入 io.BytesIO，
+    因此这里使用 QBuffer 在内存中完成编码。
+    """
+    buffer = QBuffer()
+    buffer.open(QIODevice.WriteOnly)
+    img.save(buffer, "PNG")
+    return base64.b64encode(bytes(buffer.data())).decode()
 
 
 class OverlayWindow(QtWidgets.QWidget):
@@ -108,12 +122,7 @@ class OverlayWindow(QtWidgets.QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         
-        # 半透明遮罩
-        painter.setOpacity(0.3)
-        painter.fillRect(self.rect(), QBrush(QColor(0, 0, 0)))
-        painter.setOpacity(1.0)
-        
-        # 绘制截图
+        # 先绘制截图
         if self.screenshot:
             # 缩放适应窗口
             img = self.screenshot.scaled(
@@ -123,6 +132,11 @@ class OverlayWindow(QtWidgets.QWidget):
             x = (self.width() - img.width()) // 2
             y = (self.height() - img.height()) // 2
             painter.drawImage(x, y, img)
+        
+        # 再叠加半透明遮罩，压暗背景，突出标注与对话框
+        painter.setOpacity(0.45)
+        painter.fillRect(self.rect(), QBrush(QColor(0, 0, 0)))
+        painter.setOpacity(1.0)
         
         # 绘制已确认的圆形
         painter.setPen(QPen(self.brush_color, self.brush_size))
@@ -150,10 +164,16 @@ class OverlayWindow(QtWidgets.QWidget):
 
 class ChatDialog(QtWidgets.QWidget):
     """问答对话框"""
-    
+
+    # API 在后台线程调用，通过信号把结果投递回主线程更新 UI，
+    # 避免在非 GUI 线程创建/挂载 QWidget（Qt 不允许）。
+    _response_ready = pyqtSignal(bool, str)
+
     def __init__(self, overlay: OverlayWindow, parent=None):
         super().__init__(parent)
         self.overlay = overlay
+        self._thinking_label = None
+        self._response_ready.connect(self._on_response)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setStyleSheet("""
@@ -266,11 +286,12 @@ class ChatDialog(QtWidgets.QWidget):
             align = Qt.AlignLeft
         
         msg_box.setText(content)
-        self.chat_layout.setAlignment(msg_box, align)
         self.chat_layout.addWidget(msg_box)
+        self.chat_layout.setAlignment(msg_box, align)
         self.chat_area.verticalScrollBar().setValue(
             self.chat_area.verticalScrollBar().maximum()
         )
+        return msg_box
         
     def send_question(self):
         question = self.input_box.text().strip()
@@ -282,9 +303,7 @@ class ChatDialog(QtWidgets.QWidget):
         
         # 获取带标注的截图
         annotated_img = self.overlay.get_annotated_image()
-        buffered = io.BytesIO()
-        annotated_img.save(buffered, format='PNG')
-        img_base64 = base64.b64encode(buffered.getvalue()).decode()
+        img_base64 = qimage_to_base64_png(annotated_img)
         
         # 构造多模态消息：图片 + 文字
         user_msg = {
@@ -304,14 +323,12 @@ class ChatDialog(QtWidgets.QWidget):
         # 添加到历史
         self.overlay.chat_history.append(user_msg)
         
-        # 调用API
-        threading.Thread(target=self._call_api, args=(question,)).start()
+        # 主线程里先显示占位气泡，再启动后台线程请求 API
+        self._thinking_label = self.add_message("assistant", "思考中...")
+        threading.Thread(target=self._call_api, args=(question,), daemon=True).start()
     
     def _call_api(self, question: str):
-        """后台调用API"""
-        self.add_message("assistant", "思考中...")
-        
-        # 构建messages
+        """后台调用API（仅做网络请求，UI 更新通过信号回到主线程）"""
         messages = [
             {"role": "system", "content": """你是一个智能学习助手。用户会在屏幕截图上用红色圆圈标注出自己有疑问的地方。
 请仔细看图，理解标注区域的内容，然后回答用户的问题。
@@ -333,7 +350,7 @@ class ChatDialog(QtWidgets.QWidget):
         
         try:
             response = requests.post(
-                "https://openrouter.ai/api/v1/chat/completions",
+                API_ENDPOINT,
                 headers=headers,
                 json=payload,
                 timeout=60
@@ -342,29 +359,24 @@ class ChatDialog(QtWidgets.QWidget):
             if response.status_code == 200:
                 result = response.json()
                 answer = result["choices"][0]["message"]["content"]
-                
-                # 更新历史
-                self.overlay.chat_history.append({
-                    "role": "assistant", 
-                    "content": answer
-                })
-                
-                # 移除"思考中..."
-                self.chat_layout.removeWidget(
-                    self.chat_layout.itemAt(self.chat_layout.count() - 1).widget()
-                )
-                self.add_message("assistant", answer)
+                self._response_ready.emit(True, answer)
             else:
-                self.chat_layout.removeWidget(
-                    self.chat_layout.itemAt(self.chat_layout.count() - 1).widget()
+                self._response_ready.emit(
+                    False, f"API错误: {response.status_code}\n{response.text[:200]}"
                 )
-                self.add_message("assistant", f"API错误: {response.status_code}\n{response.text[:200]}")
-                
         except Exception as e:
-            self.chat_layout.removeWidget(
-                self.chat_layout.itemAt(self.chat_layout.count() - 1).widget()
-            )
-            self.add_message("assistant", f"请求失败: {str(e)}")
+            self._response_ready.emit(False, f"请求失败: {str(e)}")
+    
+    def _on_response(self, ok: bool, text: str):
+        """主线程槽：移除占位气泡并渲染最终回答"""
+        if self._thinking_label is not None:
+            self.chat_layout.removeWidget(self._thinking_label)
+            self._thinking_label.deleteLater()
+            self._thinking_label = None
+        
+        if ok:
+            self.overlay.chat_history.append({"role": "assistant", "content": text})
+        self.add_message("assistant", text)
 
 
 class MenuWindow(QtWidgets.QWidget):
@@ -476,20 +488,27 @@ def main():
     app = QtWidgets.QApplication(sys.argv)
     
     # 隐藏任务栏图标
-    app.setQuitOnLastWindowFalse(False)
+    app.setQuitOnLastWindowClosed(False)
     
     menu = MenuWindow(app)
     menu.show()
     
-    # 设置全局快捷键
-    setup_global_hotkey(app, menu)
+    # 设置全局快捷键（在无 root / 无输入设备的环境下降级为仅悬浮球）
+    hotkeys_ok = True
+    try:
+        setup_global_hotkey(app, menu)
+    except Exception as e:
+        hotkeys_ok = False
+        print(f"[warn] 全局快捷键不可用: {e}")
+        print("[warn] 仍可通过点击悬浮球使用截图/标注/问答功能。")
     
     print("=" * 50)
     print("AI Study Assistant 已启动")
-    print("快捷键:")
-    print("  Ctrl+Shift+A  - 呼出悬浮菜单")
-    print("  Ctrl+Shift+D  - 进入画板模式(圈注问题)")
-    print("  Escape        - 退出画板/隐藏")
+    if hotkeys_ok:
+        print("快捷键:")
+        print("  Ctrl+Shift+A  - 呼出悬浮菜单")
+        print("  Ctrl+Shift+D  - 进入画板模式(圈注问题)")
+        print("  Escape        - 退出画板/隐藏")
     print("=" * 50)
     print("请确保已配置 API_KEY 和 API_ENDPOINT")
     print()
